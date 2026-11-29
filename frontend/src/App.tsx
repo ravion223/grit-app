@@ -13,6 +13,7 @@ import { SessionHistory } from './components/SessionHistory';
 import { UnlockScreen } from './components/UnlockScreen';
 import { useGritData } from './hooks/useGritData';
 import { useTimer } from './hooks/useTimer';
+import { useTodayKey } from './hooks/useTodayKey';
 import type {
   Category,
   CategoryCreate,
@@ -20,7 +21,6 @@ import type {
   DailyLogUpsert,
 } from './types';
 import { calculateProgress } from './utils/progress';
-import { getDayKey } from './utils/time';
 
 export function App() {
   const {
@@ -67,7 +67,7 @@ export function App() {
     setIsCommandPaletteOpen(true);
   };
 
-  const todayKey = useMemo(() => getDayKey(), []);
+  const todayKey = useTodayKey();
   const hasShutdownToday = useMemo(
     () => dailyLogsMap.has(todayKey),
     [dailyLogsMap, todayKey],
@@ -84,11 +84,16 @@ export function App() {
 
   const elapsedSeconds = useTimer(activeSession, activeCategory);
 
-  const { byCategory: progressByCategory, global: globalProgress } = useMemo(
-    () =>
-      calculateProgress(categories, sessions, activeSession, elapsedSeconds),
-    [categories, sessions, activeSession, elapsedSeconds],
-  );
+  const { byCategory: progressByCategory, global: globalProgress } =
+    useMemo(() => {
+      void todayKey;
+      return calculateProgress(
+        categories,
+        sessions,
+        activeSession,
+        elapsedSeconds,
+      );
+    }, [categories, sessions, activeSession, elapsedSeconds, todayKey]);
 
   const handleOpenShutdown = (date?: string) => {
     setShutdownDate(date || todayKey);
@@ -243,6 +248,7 @@ export function App() {
               sessions={sessions}
               categories={categories}
               dailyLogsMap={dailyLogsMap}
+              todayKey={todayKey}
               onUpdateSession={updateSession}
               onDeleteSession={deleteSession}
               onOpenShutdown={handleOpenShutdown}
