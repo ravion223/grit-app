@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { categoriesApi } from '../api/categories';
 import {
   clearStoredSecretKey,
@@ -9,50 +9,16 @@ import {
 } from '../api/client';
 import { dailyLogsApi } from '../api/dailyLogs';
 import { sessionsApi } from '../api/sessions';
-import type {
-  Category,
-  CategoryCreate,
-  CategoryUpdate,
-  DailyLog,
-  DailyLogUpsert,
-  SessionUpdate,
-  TimeSession,
-} from '../types';
-import { parseBackendDate } from '../utils/time';
-
-function finishSessionLocally(
-  session: TimeSession,
-  endTimeIso: string,
-  note?: string,
-): TimeSession {
-  const startMs = parseBackendDate(session.start_time).getTime();
-  const endMs = Date.parse(endTimeIso);
-  const durationSeconds = Math.max(0, Math.floor((endMs - startMs) / 1000));
-
-  return {
-    ...session,
-    end_time: endTimeIso,
-    duration_seconds: durationSeconds,
-    note: note?.trim() ? note.trim() : session.note,
-  };
-}
-
-function upsertSession(
-  list: TimeSession[],
-  item: TimeSession,
-  replaceId = item.id,
-): TimeSession[] {
-  const exists = list.some((s) => s.id === replaceId);
-  return exists
-    ? list.map((s) => (s.id === replaceId ? item : s))
-    : [item, ...list];
-}
+import {
+  getApiErrorMessage,
+  SESSIONS_LIMIT,
+  STALE_AFTER_MS,
+} from './grit-data/sessionUtils';
+import { useCategories } from './grit-data/useCategories';
+import { useDailyLogs } from './grit-data/useDailyLogs';
+import { useSessions } from './grit-data/useSessions';
 
 export function useGritData() {
-  const [categories, setCategories] = useState<Category[]>([]);
-  const [sessions, setSessions] = useState<TimeSession[]>([]);
-  const [dailyLogs, setDailyLogs] = useState<DailyLog[]>([]);
-  const [activeSession, setActiveSession] = useState<TimeSession | null>(null);
   const [isLocked, setIsLocked] = useState<boolean>(
     () => !getStoredSecretKey(),
   );
@@ -61,36 +27,92 @@ export function useGritData() {
   );
   const [error, setError] = useState<string | null>(null);
 
-  const mutationSeqRef = useRef(0);
+  const lastFetchedAtRef = useRef(0);
+  const inFlightLoadRef = useRef<Promise<void> | null>(null);
 
-  const loadAllData = useCallback(async (sessionLimit = 2000) => {
-    const [catsData, sessionsData, activeData, logsData] = await Promise.all([
-      categoriesApi.getAll(),
-      sessionsApi.getAll({ limit: sessionLimit }),
-      sessionsApi.getActive(),
-      dailyLogsApi.getAll(),
-    ]);
-    setCategories(catsData);
-    setSessions(sessionsData);
-    setActiveSession(activeData);
-    setDailyLogs(logsData);
-  }, []);
+  const {
+    sessions,
+    setSessions,
+    activeSession,
+    setActiveSession,
+    mutationSeqRef,
+    startOrSwitchSession,
+    stopActiveSession,
+    updateSession,
+    deleteSession,
+    handleCategoryArchived,
+  } = useSessions({ setError });
+
+  const {
+    categories,
+    setCategories,
+    activeCategories,
+    createCategory,
+    updateCategory,
+    archiveCategory,
+  } = useCategories({ onCategoryArchived: handleCategoryArchived });
+
+  const {
+    dailyLogs,
+    setDailyLogs,
+    dailyLogsMap,
+    upsertDailyLog,
+    deleteDailyLog,
+  } = useDailyLogs();
+
+  const loadAllData = useCallback(
+    async (sessionLimit = SESSIONS_LIMIT) => {
+      if (inFlightLoadRef.current) {
+        return inFlightLoadRef.current;
+      }
+
+      const request = (async () => {
+        const seqBefore = mutationSeqRef.current;
+        const [catsData, sessionsData, activeData, logsData] =
+          await Promise.all([
+            categoriesApi.getAll(),
+            sessionsApi.getAll({ limit: sessionLimit }),
+            sessionsApi.getActive(),
+            dailyLogsApi.getAll(),
+          ]);
+        if (seqBefore !== mutationSeqRef.current) return;
+
+        setCategories(catsData);
+        setSessions(sessionsData);
+        setActiveSession(activeData);
+        setDailyLogs(logsData);
+        lastFetchedAtRef.current = Date.now();
+      })();
+
+      inFlightLoadRef.current = request;
+      try {
+        await request;
+      } finally {
+        inFlightLoadRef.current = null;
+      }
+    },
+    [
+      mutationSeqRef,
+      setActiveSession,
+      setCategories,
+      setDailyLogs,
+      setSessions,
+    ],
+  );
 
   const refresh = useCallback(async () => {
     setError(null);
     try {
-      await loadAllData(2000);
+      await loadAllData(SESSIONS_LIMIT);
       setIsLocked(false);
     } catch (err) {
       if (isUnauthorizedError(err)) {
         setIsLocked(true);
         return;
       }
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Unable to connect to the Grit API server.';
-      setError(msg);
+      setError(
+        getApiErrorMessage(err, 'Unable to connect to the Grit API server.'),
+      );
     }
   }, [loadAllData]);
 
@@ -103,7 +125,7 @@ export function useGritData() {
       setStoredSecretKey(trimmed);
       setLoading(true);
       try {
-        await loadAllData(2000);
+        await loadAllData(SESSIONS_LIMIT);
         setIsLocked(false);
         setError(null);
       } catch (err) {
@@ -122,6 +144,7 @@ export function useGritData() {
 
   useEffect(() => {
     const unsubscribe = subscribeUnauthorized(() => {
+      lastFetchedAtRef.current = 0;
       setIsLocked(true);
       setError(null);
     });
@@ -133,7 +156,7 @@ export function useGritData() {
     let cancelled = false;
     (async () => {
       try {
-        await loadAllData(2000);
+        await loadAllData(SESSIONS_LIMIT);
         if (!cancelled) {
           setIsLocked(false);
           setError(null);
@@ -143,11 +166,12 @@ export function useGritData() {
           if (isUnauthorizedError(err)) {
             setIsLocked(true);
           } else {
-            const msg =
-              err instanceof Error
-                ? err.message
-                : 'Unable to connect to the Grit API server.';
-            setError(msg);
+            setError(
+              getApiErrorMessage(
+                err,
+                'Unable to connect to the Grit API server.',
+              ),
+            );
           }
         }
       } finally {
@@ -163,162 +187,29 @@ export function useGritData() {
     };
   }, [loadAllData]);
 
-  const activeCategories = useMemo(
-    () => categories.filter((cat) => !cat.is_archived),
-    [categories],
-  );
+  useEffect(() => {
+    if (isLocked) return;
 
-  const dailyLogsMap = useMemo(
-    () => new Map(dailyLogs.map((log) => [log.log_date, log])),
-    [dailyLogs],
-  );
+    const revalidateIfStale = () => {
+      // Stale data check
+      if (Date.now() - lastFetchedAtRef.current < STALE_AFTER_MS) return;
+      void refresh();
+    };
 
-  const upsertDailyLog = useCallback(
-    async (logDate: string, data: DailyLogUpsert) => {
-      const saved = await dailyLogsApi.upsert(logDate, data);
-      setDailyLogs((prev) => {
-        const exists = prev.some((l) => l.log_date === logDate);
-        if (exists) {
-          return prev.map((l) => (l.log_date === logDate ? saved : l));
-        }
-        return [saved, ...prev];
-      });
-      return saved;
-    },
-    [],
-  );
-
-  const deleteDailyLog = useCallback(async (logDate: string) => {
-    await dailyLogsApi.delete(logDate);
-    setDailyLogs((prev) => prev.filter((l) => l.log_date !== logDate));
-  }, []);
-
-  const startOrSwitchSession = useCallback(
-    async (categoryId: number) => {
-      setError(null);
-      const prevActive = activeSession;
-      const prevSessions = sessions;
-      const reqId = ++mutationSeqRef.current;
-      try {
-        const tempId = -Date.now();
-        const nowIso = new Date().toISOString();
-        const optimisticActive: TimeSession = {
-          id: tempId,
-          category_id: categoryId,
-          start_time: nowIso,
-          end_time: null,
-          duration_seconds: null,
-          note: null,
-        };
-
-        if (prevActive) {
-          setSessions((prev) =>
-            upsertSession(prev, finishSessionLocally(prevActive, nowIso)),
-          );
-        }
-        setActiveSession(optimisticActive);
-        const started = await sessionsApi.start({ category_id: categoryId });
-        if (reqId !== mutationSeqRef.current) return;
-        setActiveSession(started);
-
-        if (prevActive) {
-          const updatedSessions = await sessionsApi.getAll({ limit: 2000 });
-          if (reqId !== mutationSeqRef.current) return;
-          setSessions(updatedSessions);
-        }
-      } catch (err) {
-        if (reqId !== mutationSeqRef.current) return;
-        setActiveSession(prevActive);
-        setSessions(prevSessions);
-        setError(
-          err instanceof Error ? err.message : 'Failed to start session',
-        );
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        revalidateIfStale();
       }
-    },
-    [activeSession, sessions],
-  );
+    };
 
-  const stopActiveSession = useCallback(
-    async (optionalNote?: string) => {
-      setError(null);
-      if (!activeSession) return;
-      const prevActive = activeSession;
-      const prevSessions = sessions;
-      const reqId = ++mutationSeqRef.current;
-      try {
-        const nowIso = new Date().toISOString();
-        const optimisticStopped = finishSessionLocally(
-          prevActive,
-          nowIso,
-          optionalNote,
-        );
-        setActiveSession(null);
-        setSessions((prev) => upsertSession(prev, optimisticStopped));
-        let stopped = await sessionsApi.stop();
-        if (optionalNote && optionalNote.trim()) {
-          stopped = await sessionsApi.update(stopped.id, {
-            note: optionalNote.trim(),
-          });
-        }
-        if (reqId !== mutationSeqRef.current) return;
-        setActiveSession(null);
-        setSessions((prev) => upsertSession(prev, stopped, prevActive.id));
-      } catch (err) {
-        if (reqId !== mutationSeqRef.current) return;
-        setActiveSession(prevActive);
-        setSessions(prevSessions);
-        setError(err instanceof Error ? err.message : 'Failed to stop session');
-      }
-    },
-    [activeSession, sessions],
-  );
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('online', revalidateIfStale);
 
-  const createCategory = useCallback(async (data: CategoryCreate) => {
-    const created = await categoriesApi.create(data);
-    setCategories((prev) =>
-      prev.some((cat) => cat.id === created.id)
-        ? prev.map((cat) => (cat.id === created.id ? created : cat))
-        : [...prev, created],
-    );
-    return created;
-  }, []);
-
-  const updateCategory = useCallback(
-    async (id: number, data: CategoryUpdate) => {
-      const updated = await categoriesApi.update(id, data);
-      setCategories((prev) =>
-        prev.map((cat) => (cat.id === id ? updated : cat)),
-      );
-      return updated;
-    },
-    [],
-  );
-
-  const archiveCategory = useCallback(
-    async (id: number) => {
-      const archived = await categoriesApi.archive(id);
-      setCategories((prev) =>
-        prev.map((cat) => (cat.id === id ? archived : cat)),
-      );
-      if (activeSession?.category_id === id) {
-        setActiveSession(null);
-      }
-      const updatedSessions = await sessionsApi.getAll({ limit: 2000 });
-      setSessions(updatedSessions);
-    },
-    [activeSession],
-  );
-
-  const updateSession = useCallback(async (id: number, data: SessionUpdate) => {
-    const updated = await sessionsApi.update(id, data);
-    setSessions((prev) => prev.map((s) => (s.id === id ? updated : s)));
-    return updated;
-  }, []);
-
-  const deleteSession = useCallback(async (id: number) => {
-    await sessionsApi.delete(id);
-    setSessions((prev) => prev.filter((s) => s.id !== id));
-  }, []);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('online', revalidateIfStale);
+    };
+  }, [isLocked, refresh]);
 
   return {
     categories,

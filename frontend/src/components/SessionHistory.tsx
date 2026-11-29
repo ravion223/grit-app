@@ -1,8 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { sessionsApi } from '../api/sessions';
 import type { Category, DailyLog, SessionUpdate, TimeSession } from '../types';
 import { exportSessionsToCsv } from '../utils/csv';
-import { getDayKey, getMonthKey } from '../utils/time';
+import { getDayKey } from '../utils/time';
 import { DailySessionGroup } from './history/DailySessionGroup';
 import { EmptyHistory } from './history/EmptyHistory';
 import { ExportMenu } from './history/ExportMenu';
@@ -17,6 +17,7 @@ interface SessionHistoryProps {
   sessions: TimeSession[];
   categories: Category[];
   dailyLogsMap: Map<string, DailyLog>;
+  todayKey: string;
   onUpdateSession: (id: number, data: SessionUpdate) => Promise<TimeSession>;
   onDeleteSession: (id: number) => Promise<void>;
   onOpenShutdown: (dayKey: string) => void;
@@ -26,12 +27,21 @@ export function SessionHistory({
   sessions,
   categories,
   dailyLogsMap,
+  todayKey,
   onUpdateSession,
   onDeleteSession,
   onOpenShutdown,
 }: SessionHistoryProps) {
-  const currentMonthKey = useMemo(() => getMonthKey(), []);
+  const currentMonthKey = todayKey.slice(0, 7);
+  const [prevCurrentMonthKey, setPrevCurrentMonthKey] =
+    useState<string>(currentMonthKey);
   const [selectedMonth, setSelectedMonth] = useState<string>(currentMonthKey);
+  if (currentMonthKey !== prevCurrentMonthKey) {
+    setPrevCurrentMonthKey(currentMonthKey);
+    if (selectedMonth === prevCurrentMonthKey) {
+      setSelectedMonth(currentMonthKey);
+    }
+  }
   const [selectedCategory, setSelectedCategory] =
     useState<CategoryFilterValue>('all');
   const [groupByDay, setGroupByDay] = useState<boolean>(true);
@@ -59,6 +69,7 @@ export function SessionHistory({
     selectedCategory,
     sortOrder,
     currentMonthKey,
+    todayKey,
   });
 
   const handleExportCurrentView = () => {

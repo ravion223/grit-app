@@ -25,6 +25,7 @@ interface UseHistoryDataParams {
   selectedCategory: CategoryFilterValue;
   sortOrder: 'desc' | 'asc';
   currentMonthKey: string;
+  todayKey: string;
 }
 
 export function useHistoryData({
@@ -35,6 +36,7 @@ export function useHistoryData({
   selectedCategory,
   sortOrder,
   currentMonthKey,
+  todayKey,
 }: UseHistoryDataParams) {
   const categoryMap = useMemo(
     () => new Map(categories.map((cat) => [cat.id, cat])),
@@ -85,10 +87,10 @@ export function useHistoryData({
     [allCompletedSessions, selectedMonth],
   );
 
-  const { elapsedDaysInMonth } = useMemo(
-    () => getMonthDayCounts(selectedMonth),
-    [selectedMonth],
-  );
+  const { elapsedDaysInMonth } = useMemo(() => {
+    void todayKey;
+    return getMonthDayCounts(selectedMonth);
+  }, [selectedMonth, todayKey]);
 
   // Compute aggregated monthly & daily stats per category for the selected month
   const {
